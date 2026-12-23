@@ -1,0 +1,99 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Show Flutter version
+        run: flutter --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze (non-blocking)
+        continue-on-error: true
+        run: flutter analyze
+
+      - name: Run unit tests
+        run: flutter test
+
+      - name: Build release APK
+        run: |
+          flutter build apk --release \
+            --build-name=1.0.0 \
+            --build-number=${{ github.run_number }}
+
+      - name: Prepare APK artifact
+        id: apk
+        run: |
+          mkdir -p dist
+          SRC="build/app/outputs/flutter-apk/app-release.apk"
+          NAME="SpaceRJ-VoucherManager-v1.0.0-build${{ github.run_number }}.apk"
+          cp "$SRC" "dist/$NAME"
+          cp "$SRC" "dist/SpaceRJ-VoucherManager.apk"
+          ls -lh dist
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: space-rj-voucher-manager-apk
+          path: dist/SpaceRJ-VoucherManager.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Space RJ Voucher Manager v1.0.${{ github.run_number }}
+          body: |
+            ## Space RJ Voucher Manager — Android APK
+
+            Built automatically from commit `${{ github.sha }}`.
+
+            ### Install
+            1. Download `SpaceRJ-VoucherManager-v1.0.0-build${{ github.run_number }}.apk` below.
+            2. On your Android phone, allow **Install unknown apps** for the browser / file manager.
+            3. Open the APK and install.
+
+            ### Features
+            - Ruijie Cloud OpenAPI login (App ID + Secret, or Access Token)
+            - Voucher generator (package, quantity, numeric / alphanumeric / alphabetic codes)
+            - A4 PDF export and system print (`pdf` + `printing`)
+            - Online users with MAC, IP, data usage, bypass-risk alerts and Block / Unblock
+            - Bilingual UI: English / မြန်မာ · Material 3
+          files: |
+            dist/${{ steps.apk.outputs.name }}
+            dist/SpaceRJ-VoucherManager.apk
+          fail_on_unmatched_files: true
