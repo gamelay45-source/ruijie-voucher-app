@@ -225,7 +225,7 @@ class _HomeShellState extends State<HomeShell> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Space RJ',
+                                'KG Master',
                                 style: TextStyle(
                                   color: Colors.white,
                                   fontSize: 17,

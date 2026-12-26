@@ -6,7 +6,7 @@
 
     <application
         android:name="${applicationName}"
-        android:label="Space RJ"
+        android:label="KG Master"
         android:icon="@drawable/ic_launcher">
         <activity
             android:name=".MainActivity"

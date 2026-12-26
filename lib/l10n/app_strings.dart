@@ -11,7 +11,7 @@ class AppStrings {
   String _t(String en, String my) => isMy ? my : en;
 
   // Brand / language
-  String get appName => 'Space RJ';
+  String get appName => 'KG Master';
   String get appTagline => _t(
     'Ruijie Cloud Voucher Manager',
     'Ruijie Cloud ဗောက်ချာ စီမံခန့်ခွဲမှု',
@@ -389,8 +389,8 @@ class AppStrings {
   String get siteLabel => _t('Current site', 'လက်ရှိဆိုဒ်');
   String get aboutSection => _t('About', 'အကြောင်း');
   String get aboutBody => _t(
-    'Space RJ Voucher Manager v1.0.0\nConnects directly to Ruijie Cloud OpenAPI. Voucher, account and online-user data comes from your Ruijie Cloud network. Credentials stay on this device.',
-    'Space RJ Voucher Manager v1.0.0\nRuijie Cloud OpenAPI နှင့် တိုက်ရိုက်ချိတ်ဆက်ပါသည်။ ဗောက်ချာ၊ အကောင့်နှင့် အွန်လိုင်းအသုံးပြုသူ အချက်အလက်များသည် သင့် Ruijie Cloud ကွန်ရက်မှ ရယူထားခြင်းဖြစ်ပါသည်။ အထောက်အထားများကို ဤစက်ပေါ်တွင်သာ သိမ်းဆည်းထားပါသည်။',
+    'KG Master Voucher Manager v1.0.0\nConnects directly to Ruijie Cloud OpenAPI. Voucher, account and online-user data comes from your Ruijie Cloud network. Credentials stay on this device.',
+    'KG Master Voucher Manager v1.0.0\nRuijie Cloud OpenAPI နှင့် တိုက်ရိုက်ချိတ်ဆက်ပါသည်။ ဗောက်ချာ၊ အကောင့်နှင့် အွန်လိုင်းအသုံးပြုသူ အချက်အလက်များသည် သင့် Ruijie Cloud ကွန်ရက်မှ ရယူထားခြင်းဖြစ်ပါသည်။ အထောက်အထားများကို ဤစက်ပေါ်တွင်သာ သိမ်းဆည်းထားပါသည်။',
   );
   String get versionLabel => _t('Version', 'ဗားရှင်း');
 

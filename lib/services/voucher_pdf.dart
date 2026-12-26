@@ -187,7 +187,7 @@ pw.Widget _buildTicket(Voucher v, VoucherPdfOptions options) {
                 borderRadius: pw.BorderRadius.circular(1.2 * PdfPageFormat.mm),
               ),
               child: pw.Text(
-                'SPACE RJ',
+                'KG MASTER',
                 style: pw.TextStyle(
                   color: PdfColors.white,
                   fontSize: 6.8,

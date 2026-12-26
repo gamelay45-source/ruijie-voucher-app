@@ -596,7 +596,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Space RJ',
+                          'KG Master',
                           style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w800,

@@ -30,7 +30,7 @@ class SpaceRjApp extends StatelessWidget {
     }
 
     return MaterialApp(
-      title: 'Space RJ',
+      title: 'KG Master',
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
       home: home,
@@ -65,7 +65,7 @@ class SplashScreen extends StatelessWidget {
                   const AppLogo(size: 88, radius: 26),
                   const SizedBox(height: 24),
                   const Text(
-                    'Space RJ',
+                    'KG Master',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 29,
