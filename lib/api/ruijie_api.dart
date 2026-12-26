@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
+import '../services/portal_login.dart';
 import '../utils/formatters.dart';
 
 /// Ruijie Cloud answered with a non-zero business code.
@@ -71,12 +72,18 @@ List<dynamic> extractList(dynamic source, List<String> keys, {int depth = 0}) {
   return const [];
 }
 
-/// Thin, tested-shape REST client for the Ruijie Cloud OpenAPI.
+/// Ruijie Cloud client.
 ///
-/// Authentication: POST `oauth20/client/access_token` with appid + secret
-/// (or a pre-issued access token). Every business call carries `access_token`
-/// as a query parameter. On code 3 / 4 the token is renewed once automatically
-/// when App ID + Secret are available.
+/// Authentication:
+///  * Email & Password mode signs in at Ruijie Cloud's web portal SSO
+///    (`/sso/login`) and keeps the resulting `/webproxy` `SESSION` cookie.
+///    Every business call goes through `/webproxy/common/api` with that cookie
+///    using the same envelopes as the official portal.
+///  * App ID & Secret mode exchanges them at `oauth20/client/access_token`.
+///  * Token mode uses a pasted token.
+///
+/// OpenAPI modes carry `access_token` as a query parameter and renew it on
+/// code 3 / 4. Email mode silently signs in again if the portal session expires.
 class RuijieApi {
   RuijieApi({String baseUrl = defaultBase, http.Client? client})
     : _baseUrl = normalizeBaseUrl(baseUrl),
@@ -86,30 +93,46 @@ class RuijieApi {
   static const String fixedLoginToken = 'd63dss0a81e4415a889ac5b78fsc904a';
   static const String modeAppId = 'appid';
   static const String modeToken = 'token';
+  static const String modeEmail = 'email';
 
   static const Duration _timeout = Duration(seconds: 30);
 
   final http.Client _client;
   String _baseUrl;
-  String _authMode = modeAppId;
+  String _authMode = modeEmail;
   String _appId = '';
   String _appSecret = '';
+  String _email = '';
+  String _password = '';
   String? _accessToken;
+
+  // Web portal session (email mode).
+  String _portalCookies = '';
+  String _portalTenantName = '';
+  String _portalTenantId = '';
+  String _portalAccount = '';
 
   String get baseUrl => _baseUrl;
   String get authMode => _authMode;
   String? get accessToken => _accessToken;
+  String get portalCookies => _portalCookies;
+  bool get hasPortalSession => _portalCookies.isNotEmpty;
   bool get canAutoReauth =>
-      _authMode == modeAppId && _appId.isNotEmpty && _appSecret.isNotEmpty;
+      (_authMode == modeAppId && _appId.isNotEmpty && _appSecret.isNotEmpty) ||
+      (_authMode == modeEmail && _email.isNotEmpty && _password.isNotEmpty);
 
   /// Configure credentials. [token] may hold a cached token for App ID mode or
-  /// the user-supplied token for token mode.
+  /// the user-supplied token for token mode. [portalCookies] is a previously
+  /// saved web portal cookie header for Email & Password mode.
   void configure({
     required String mode,
     String appId = '',
     String secret = '',
+    String email = '',
+    String password = '',
     String token = '',
     String? baseUrl,
+    String portalCookies = '',
   }) {
     if (baseUrl != null && baseUrl.trim().isNotEmpty) {
       _baseUrl = normalizeBaseUrl(baseUrl);
@@ -117,7 +140,22 @@ class RuijieApi {
     _authMode = mode;
     _appId = appId.trim();
     _appSecret = secret.trim();
+    _email = email.trim();
+    _password = password;
     _accessToken = token.trim().isEmpty ? null : token.trim();
+    _clearPortalContext();
+    _portalCookies = portalCookies.trim();
+  }
+
+  void setPortalCookies(String cookies) {
+    _clearPortalContext();
+    _portalCookies = cookies.trim();
+  }
+
+  void _clearPortalContext() {
+    _portalTenantName = '';
+    _portalTenantId = '';
+    _portalAccount = '';
   }
 
   void updateBaseUrl(String baseUrl) {
@@ -127,7 +165,11 @@ class RuijieApi {
   void clear() {
     _appId = '';
     _appSecret = '';
+    _email = '';
+    _password = '';
     _accessToken = null;
+    _portalCookies = '';
+    _clearPortalContext();
   }
 
   void dispose() {
@@ -136,8 +178,10 @@ class RuijieApi {
 
   // ── Authentication ────────────────────────────────────────────────
 
-  /// Exchange App ID + App Secret for a fresh access token.
+  /// Gets a fresh access token for the OpenAPI modes, or signs in to the web
+  /// portal (returning the `SESSION` cookie header) in Email & Password mode.
   Future<String> authenticate() async {
+    if (_authMode == modeEmail) return _authenticateEmail();
     if (_appId.isEmpty || _appSecret.isEmpty) {
       throw const RuijieException(1009, 'App ID and App Secret are required.');
     }
@@ -164,7 +208,60 @@ class RuijieApi {
     return token;
   }
 
+  /// Signs in to the Ruijie Cloud web portal with [email] / [password] and
+  /// stores/reuses the resulting `/webproxy` session cookie. Uses the same
+  /// http client as the API so apps and tests share one connection stack.
+  Future<String> signInPortal({String? email, String? password}) async {
+    final account = (email ?? _email).trim();
+    final secret = password ?? _password;
+    if (account.isEmpty || secret.isEmpty) {
+      throw const RuijieException(1106, 'Email and password are required.');
+    }
+    final cookies = await PortalSsoClient.signIn(
+      baseUrl: _baseUrl,
+      email: account,
+      password: secret,
+      client: _client,
+    );
+    if (!_hasSessionCookie(cookies)) {
+      throw const RuijieException(
+        3,
+        'Ruijie Cloud did not return a portal session. Please try again.',
+      );
+    }
+    _portalCookies = cookies;
+    _clearPortalContext();
+    return cookies;
+  }
+
+  Future<String> _authenticateEmail() async {
+    final cookies = await signInPortal(email: _email, password: _password);
+    _accessToken = null;
+    return cookies;
+  }
+
+  static bool _hasSessionCookie(String header) {
+    for (final part in header.split(';')) {
+      final p = part.trim();
+      if (p.startsWith('SESSION=') && p.length > 'SESSION='.length) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<void> ensureToken({bool force = false}) async {
+    if (_authMode == modeEmail) {
+      if (!force && _portalCookies.isNotEmpty) return;
+      if (!canAutoReauth) {
+        throw const RuijieException(
+          4,
+          'Portal session expired. Please reconnect.',
+        );
+      }
+      await authenticate();
+      return;
+    }
     if (!force && _accessToken != null && _accessToken!.isNotEmpty) return;
     if (canAutoReauth) {
       await authenticate();
@@ -175,8 +272,9 @@ class RuijieApi {
 
   // ── Account & sites ───────────────────────────────────────────────
 
-  /// Lightweight authenticated call used to verify a token.
+  /// Lightweight authenticated call used to verify a session.
   Future<Map<String, dynamic>> getAccountInfo() async {
+    if (_authMode == modeEmail) return _portalAccountInfo();
     final json = await _authed('GET', 'org/account/info');
     final data = json['data'];
     if (data is Map) {
@@ -186,8 +284,82 @@ class RuijieApi {
     return json;
   }
 
+  Future<Map<String, dynamic>> _portalAccountInfo() async {
+    final json = await _portalRequest(api: '/org/account/info', method: 'GET');
+    final data = json['data'];
+    var info = json;
+    if (data is Map) {
+      final map = asMap(data);
+      if (map.isNotEmpty) info = {...json, ...map};
+    }
+
+    var account = firstString(info, [
+      'account',
+      'userName',
+      'username',
+      'email',
+      'accountName',
+    ]);
+    if (account.isEmpty && info['account'] is Map) {
+      account = firstString(asMap(info['account']), [
+        'account',
+        'userName',
+        'username',
+        'email',
+        'accountName',
+      ]);
+    }
+    _portalAccount = account.isNotEmpty ? account : _email;
+
+    var tenantName = '';
+    var tenantId = '';
+    try {
+      final tenant = await _portalRequest(
+        api: '/org/tenant/info',
+        method: 'GET',
+      );
+      final tenantData = tenant['data'];
+      final tenantMap = tenantData is Map
+          ? {...tenant, ...asMap(tenantData)}
+          : tenant;
+      tenantName = firstString(tenantMap, ['tenantName', 'name', 'aliasName']);
+      tenantId = firstString(tenantMap, ['tenantId', 'id']);
+    } on RuijieException catch (e) {
+      // A stale session is fatal; other tenant-info failures fall back to the
+      // account response so sites/online users still work.
+      if (e.code == 3) rethrow;
+    }
+    if (tenantName.isEmpty) {
+      tenantName = firstString(info, ['tenantName', 'tenant', 'aliasName']);
+    }
+    if (tenantId.isEmpty) {
+      tenantId = firstString(info, ['tenantId', 'tenant_id']);
+    }
+    if (tenantName.isNotEmpty) _portalTenantName = tenantName;
+    if (tenantId.isNotEmpty) _portalTenantId = tenantId;
+
+    if (tenantName.isNotEmpty || tenantId.isNotEmpty) {
+      info = {
+        ...info,
+        if (tenantName.isNotEmpty) 'tenantName': tenantName,
+        if (tenantId.isNotEmpty) 'tenantId': tenantId,
+      };
+    }
+    return info;
+  }
+
+  Future<void> _ensurePortalContext() async {
+    if (_portalTenantName.isNotEmpty &&
+        _portalTenantId.isNotEmpty &&
+        _portalAccount.isNotEmpty) {
+      return;
+    }
+    await _portalAccountInfo();
+  }
+
   /// All network groups / sites, flattened in tree order.
   Future<List<SiteGroup>> getGroupTree() async {
+    if (_authMode == modeEmail) return _portalGroupTree();
     var json = await _authed(
       'GET',
       'group/single/tree',
@@ -201,14 +373,70 @@ class RuijieApi {
     return groups;
   }
 
+  Future<List<SiteGroup>> _portalGroupTree() async {
+    final json = await _portalRequest(
+      api: '/group/all/tree?1=1&group_id=0',
+      method: 'GET',
+    );
+    final groups = parseGroupTree(json);
+    final seen = groups.map((g) => g.id).toSet();
+
+    // Projects shared with this account are listed separately by the portal.
+    try {
+      final shared = await _portalRequest(
+        api: '/network/cooperate/share/imported-project/list?pageNum=1&pageSize=100',
+        method: 'GET',
+      );
+      final list = extractList(shared, [
+        'sharedGroupList',
+        'list',
+        'data',
+        'records',
+      ]);
+      for (final item in list) {
+        final map = asMap(item);
+        if (map.isEmpty) continue;
+        final id = asInt(
+          map['groupId'] ?? map['group_id'] ?? map['id'] ?? map['gid'],
+        );
+        final name = firstString(map, [
+          'groupName',
+          'name',
+          'aliasName',
+          'group_name',
+        ]);
+        if (id <= 0 || name.isEmpty || !seen.add(id)) continue;
+        groups.add(
+          SiteGroup(
+            id: id,
+            name: name,
+            type: 'BUILDING',
+            description: 'Shared project',
+          ),
+        );
+      }
+    } on RuijieException catch (e) {
+      if (groups.isEmpty && e.isAuthError) rethrow;
+      // Shared projects are optional for accounts that own their networks.
+    }
+    return groups;
+  }
+
   // ── Voucher packages & vouchers ───────────────────────────────────
 
   Future<List<VoucherPackage>> getUserGroups(int groupId) async {
-    final json = await _authed(
-      'GET',
-      'intl/usergroup/list/$groupId',
-      query: {'pageIndex': '1', 'pageSize': '100'},
-    );
+    final json = _authMode == modeEmail
+        ? await _portalRequest(
+            api: '/intl/usergroup/list/{group_Id}',
+            method: 'GET',
+            replaces: {'group_Id': '$groupId'},
+            querys: {'pageIndex': 1, 'pageSize': 100, 'group_id': groupId},
+          )
+        : await _authed(
+            'GET',
+            'intl/usergroup/list/$groupId',
+            query: {'pageIndex': '1', 'pageSize': '100'},
+          );
     final list = extractList(json, [
       'data',
       'list',
@@ -232,11 +460,52 @@ class RuijieApi {
     int groupId,
     Map<String, dynamic> body,
   ) async {
-    final json = await _authed(
-      'POST',
-      'open/auth/voucher/create/$groupId',
-      body: body,
+    final json = _authMode == modeEmail
+        ? await _portalCreateVouchers(groupId, body)
+        : await _authed(
+            'POST',
+            'open/auth/voucher/create/$groupId',
+            body: body,
+          );
+    return _extractCreatedVouchers(json);
+  }
+
+  Future<Map<String, dynamic>> _portalCreateVouchers(
+    int groupId,
+    Map<String, dynamic> body,
+  ) async {
+    await _ensurePortalContext();
+    const allowed = <String>{
+      'quantity',
+      'profile',
+      'userGroupId',
+      'createCodeType',
+      'codeSize',
+      'firstName',
+      'lastName',
+      'email',
+      'phone',
+      'comment',
+    };
+    final params = <String, dynamic>{
+      for (final entry in body.entries)
+        if (allowed.contains(entry.key)) entry.key: entry.value,
+    };
+    return _portalRequest(
+      api: '/intlSamVoucher/create/{tenantName}/{userName}/{groupId}',
+      method: 'POST',
+      replaces: {
+        'tenantName': Uri.encodeFull(_portalTenantName),
+        'userName': Uri.encodeFull(_portalAccount).trim(),
+        'groupId': '$groupId',
+      },
+      params: params,
     );
+  }
+
+  List<Map<String, dynamic>> _extractCreatedVouchers(
+    Map<String, dynamic> json,
+  ) {
     final inner = json['voucherData'];
     dynamic source = inner;
     if (inner is Map) {
@@ -255,13 +524,28 @@ class RuijieApi {
     } else {
       source = json['data'] ?? json;
     }
-    var list = extractList(source, ['list', 'vouchers', 'records', 'rows']);
+    var list = extractList(source, [
+      'list',
+      'vouchers',
+      'records',
+      'rows',
+      'data',
+    ]);
     if (list.isEmpty &&
         source is Map &&
         (source.containsKey('voucherCode') || source.containsKey('codeNo'))) {
       list = [source];
     }
-    return list.map(asMap).where((m) => m.isNotEmpty).toList();
+    final out = <Map<String, dynamic>>[];
+    for (final item in list) {
+      if (item is String) {
+        if (item.trim().isNotEmpty) out.add({'voucherCode': item.trim()});
+        continue;
+      }
+      final map = asMap(item);
+      if (map.isNotEmpty) out.add(map);
+    }
+    return out;
   }
 
   Future<VoucherPage> getVoucherPage(
@@ -269,11 +553,44 @@ class RuijieApi {
     int start = 0,
     int pageSize = 200,
   }) async {
-    final json = await _authed(
-      'GET',
-      'open/auth/voucher/getList/$groupId',
-      query: {'start': '$start', 'pageSize': '$pageSize'},
+    final json = _authMode == modeEmail
+        ? await _portalVoucherPage(groupId, start, pageSize)
+        : await _authed(
+            'GET',
+            'open/auth/voucher/getList/$groupId',
+            query: {'start': '$start', 'pageSize': '$pageSize'},
+          );
+    return _parseVoucherPage(json);
+  }
+
+  Future<Map<String, dynamic>> _portalVoucherPage(
+    int groupId,
+    int start,
+    int pageSize,
+  ) async {
+    await _ensurePortalContext();
+    return _portalRequest(
+      api: '/intlSamVoucher/getList/{tenantName}/{groupId}',
+      method: 'GET',
+      replaces: {
+        'tenantName': Uri.encodeFull(_portalTenantName),
+        'groupId': '$groupId',
+      },
+      querys: {
+        'start': start,
+        'pageSize': pageSize,
+        'name': '',
+        'userMac': '',
+        'createBegin': '',
+        'createEnd': '',
+        'status': '',
+        'tenantId': _portalTenantId,
+        'ishttps': false,
+      },
     );
+  }
+
+  VoucherPage _parseVoucherPage(Map<String, dynamic> json) {
     final dynamic vdRaw = json['voucherData'] ?? json['data'] ?? json;
     final vd = asMap(vdRaw);
     final innerCode = vd['code'];
@@ -287,7 +604,13 @@ class RuijieApi {
         ),
       );
     }
-    final list = extractList(vd, ['list', 'vouchers', 'records', 'rows']);
+    final list = extractList(vd, [
+      'list',
+      'vouchers',
+      'records',
+      'rows',
+      'data',
+    ]);
     final count = asInt(
       vd['count'] ?? vd['total'] ?? json['count'] ?? json['total'],
       list.length,
@@ -327,11 +650,8 @@ class RuijieApi {
   // ── Online users ──────────────────────────────────────────────────
 
   /// Currently connected clients (wireless + wired).
-  ///
-  /// Primary: OpenAPI `open/v1/dev/user/current-user`.
-  /// Fallback: logbiz `sta/sta_users` with `staType: currentUser` for tenants
-  /// where the first endpoint is not enabled.
   Future<List<OnlineClient>> getOnlineUsers(int groupId) async {
+    if (_authMode == modeEmail) return _portalOnlineUsers(groupId);
     try {
       final users = <OnlineClient>[];
       var total = 0;
@@ -395,7 +715,190 @@ class RuijieApi {
     }
   }
 
-  // ── Internals ─────────────────────────────────────────────────────
+  Future<List<OnlineClient>> _portalOnlineUsers(int groupId) async {
+    final users = <OnlineClient>[];
+    var total = 0;
+    for (var page = 1; page <= 5; page++) {
+      final json = await _portalRequest(
+        api: '/network/current/user/global/page',
+        method: 'GET',
+        module: 'logbiz',
+        querys: {
+          'group_id': groupId,
+          'page_index': page,
+          'page_size': 100,
+          'keyword': '',
+          'connect_type': '',
+          'sta_label': '',
+          'band': '',
+          'linked_device': '',
+        },
+      );
+      final list = extractList(json, [
+        'list',
+        'data',
+        'users',
+        'records',
+        'rows',
+      ]);
+      final totalCount = asInt(json['totalCount'], 0);
+      final currentCount = asInt(json['currentCount'], 0);
+      total = totalCount > 0
+          ? totalCount
+          : (currentCount > 0
+                ? currentCount
+                : asInt(json['total'] ?? json['count'], list.length));
+      for (final item in list) {
+        final c = OnlineClient.fromJson(asMap(item));
+        if (c.mac.isNotEmpty || c.ip.isNotEmpty) users.add(c);
+      }
+      if (list.length < 100 || (total > 0 && users.length >= total)) break;
+    }
+    return users;
+  }
+
+  // ── Portal (webproxy) transport ───────────────────────────────────
+
+  Future<Map<String, dynamic>> _portalRequest({
+    required String api,
+    required String method,
+    String module = 'default',
+    Map<String, dynamic>? params,
+    Map<String, dynamic>? querys,
+    Map<String, String>? replaces,
+  }) async {
+    await ensureToken();
+
+    var resolvedApi = api;
+    if (replaces != null) {
+      replaces.forEach((key, value) {
+        resolvedApi = resolvedApi.replaceFirst('{$key}', value);
+      });
+    }
+    // The official portal builds the request URL from the raw (replaced) API
+    // path, then percent-encodes whitespace / `#` inside the envelope's `api`.
+    final requestPath = resolvedApi.split('?').first;
+    resolvedApi = resolvedApi
+        .replaceAll(RegExp(r'\s'), '%20')
+        .replaceAll('#', '%23');
+
+    final mergedQuerys = <String, dynamic>{...?querys};
+    mergedQuerys['lang'] = 'en';
+    final cloudType = mergedQuerys['cloudType'];
+    final hasCloudType =
+        resolvedApi.contains('cloudType') ||
+        (cloudType != null && cloudType.toString().isNotEmpty);
+    if (!hasCloudType) mergedQuerys['cloudType'] = 'smb';
+
+    final envelope = <String, dynamic>{
+      'api': resolvedApi,
+      'method': method,
+      'module': module,
+      if (params != null) 'params': params,
+      'querys': mergedQuerys,
+      'authParams': {'api': resolvedApi, 'method': method},
+    };
+
+    var attempts = 0;
+    while (true) {
+      attempts++;
+      final res = await _sendPortalEnvelope(requestPath, envelope);
+      final decoded = _tryDecode(res);
+      final text = utf8.decode(res.bodyBytes, allowMalformed: true).trim();
+      final lower = text.toLowerCase();
+      final hasCode = decoded != null && decoded.containsKey('code');
+      final code = hasCode ? asInt(decoded['code'], -1) : 0;
+      final msg = decoded != null
+          ? firstString(decoded, ['msg', 'message', 'error'])
+          : '';
+      final httpStatus = res.statusCode;
+
+      final authProblem =
+          httpStatus == 401 ||
+          httpStatus == 403 ||
+          (hasCode &&
+              (code == 3 || code == -97 || code == 401 || code == 403)) ||
+          lower.contains('not login') ||
+          lower.contains('ssojump') ||
+          lower.contains('login timeout') ||
+          lower.contains('session timeout') ||
+          (decoded == null && lower.contains('/sso/login')) ||
+          (decoded == null && lower.contains('webproxy/private/login'));
+      if (authProblem) {
+        if (attempts == 1 && canAutoReauth) {
+          _portalCookies = '';
+          _clearPortalContext();
+          await authenticate();
+          continue;
+        }
+        _portalCookies = '';
+        _clearPortalContext();
+        throw RuijieException(
+          3,
+          msg.isNotEmpty
+              ? msg
+              : 'Portal session expired. Please sign in again.',
+        );
+      }
+
+      if (httpStatus < 200 || httpStatus >= 300) {
+        if (decoded != null && msg.isNotEmpty) {
+          throw RuijieException(hasCode ? code : httpStatus, msg);
+        }
+        throw RuijieException(httpStatus, 'HTTP $httpStatus');
+      }
+      if (decoded == null) {
+        throw const RuijieException(-1, 'Invalid response from Ruijie Cloud');
+      }
+      if (hasCode && code != 0) {
+        throw RuijieException(code, _errorMessage(code, msg, decoded));
+      }
+      if (decoded['success'] == false) {
+        throw RuijieException(
+          -1,
+          msg.isNotEmpty ? msg : 'Ruijie Cloud rejected the request.',
+        );
+      }
+      return decoded;
+    }
+  }
+
+  Future<http.Response> _sendPortalEnvelope(
+    String requestPath,
+    Map<String, dynamic> envelope,
+  ) async {
+    final encodedPath = Uri.encodeFull('/webproxy/common/api?$requestPath');
+    final uri = Uri.parse('$_baseUrl$encodedPath');
+    final headers = <String, String>{
+      'Accept': 'application/json',
+      'Content-Type': 'application/json; charset=utf-8',
+      'Origin': _baseUrl,
+      'Referer': '$_baseUrl/',
+      'User-Agent':
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+      if (_portalCookies.isNotEmpty) 'Cookie': _portalCookies,
+    };
+    try {
+      return await _client
+          .post(uri, headers: headers, body: jsonEncode(envelope))
+          .timeout(_timeout);
+    } on TimeoutException {
+      throw const NetworkException(
+        'Request timed out. Please check your connection and try again.',
+      );
+    } on NetworkException {
+      rethrow;
+    } on http.ClientException catch (e) {
+      throw NetworkException(
+        e.message.isEmpty ? 'Network error. Check your connection.' : e.message,
+      );
+    } catch (e) {
+      throw NetworkException('Network error: $e');
+    }
+  }
+
+  // ── OpenAPI internals ─────────────────────────────────────────────
 
   Uri _buildUri(String path, Map<String, String> params) {
     final base = Uri.parse(_baseUrl);
@@ -547,6 +1050,8 @@ class RuijieApi {
         return 'Request is still running, please retry';
       case 1009:
         return 'Login failed';
+      case 1106:
+        return 'Incorrect username or password.';
       case -1002:
         return 'Ruijie Cloud internal error';
       default:

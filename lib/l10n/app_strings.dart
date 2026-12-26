@@ -27,8 +27,12 @@ class AppStrings {
     'Connect Ruijie Cloud to generate vouchers, print A4 PDFs and keep an eye on online users.',
     'Ruijie Cloud နှင့် ချိတ်ဆက်ပြီး ဗောက်ချာထုတ်ယူခြင်း၊ A4 PDF ပရင့်ထုတ်ခြင်းနှင့် အွန်လိုင်းအသုံးပြုသူများကို စောင့်ကြည့်ခြင်းတို့ ပြုလုပ်နိုင်ပါသည်။',
   );
+  String get modeEmail => _t('Email & Password', 'အီးမေးလ်နှင့် စကားဝှက်');
   String get modeAppId => _t('App ID & Secret', 'App ID နှင့် Secret');
   String get modeToken => _t('Access Token', 'Access Token');
+  String get fieldEmail => _t('Email address', 'အီးမေးလ်');
+  String get fieldPassword => _t('Password', 'စကားဝှက်');
+  String get emailHint => 'name@example.com';
   String get fieldAppId => 'App ID';
   String get fieldAppSecret => 'App Secret';
   String get fieldAccessToken => 'Access Token';
@@ -42,13 +46,19 @@ class AppStrings {
       _t('Connect to Ruijie Cloud', 'Ruijie Cloud ချိတ်ဆက်မယ်');
   String get connecting => _t('Connecting…', 'ချိတ်ဆက်နေသည်…');
   String get secureNote => _t(
-    'Credentials are stored only on this device.',
-    'အချက်အလက်များကို ဤဖုန်းပေါ်တွင်သာ သိမ်းဆည်းထားပါသည်။',
+    'Email, password and session are encrypted on this device.',
+    'အီးမေးလ်၊ စကားဝှက်နှင့် session များကို ဤဖုန်းပေါ်တွင် encrypt လုပ်ပြီး သိမ်းဆည်းထားပါသည်။',
+  );
+  String get emailModeNote => _t(
+    'Signs in with your Ruijie Cloud account for vouchers, online users and device blocking.',
+    'ဗောက်ချာ၊ အွန်လိုင်းအသုံးပြုသူများနှင့် စက်ပိတ်ဆို့ခြင်းအတွက် သင့် Ruijie Cloud အကောင့်ဖြင့် ဝင်ရောက်ပါသည်။',
   );
   String get fillFields => _t(
     'Please fill in all required fields.',
     'လိုအပ်သော အချက်အလက်များကို ဖြည့်စွက်ပါ။',
   );
+  String get invalidEmail =>
+      _t('Enter a valid email address.', 'မှန်ကန်သော အီးမေးလ်လိပ်စာ ထည့်ပါ။');
 
   // Navigation
   String get navVouchers => _t('Vouchers', 'ဗောက်ချာ');
@@ -312,6 +322,18 @@ class AppStrings {
   );
   String get portalConnected => _t('Connected', 'ချိတ်ဆက်ပြီး');
   String get portalDisconnected => _t('Not connected', 'မချိတ်ဆက်ရသေး');
+  String get portalAutoNote => _t(
+    'Email & Password mode signs in to the portal automatically.',
+    'အီးမေးလ်နှင့် စကားဝှက် နည်းလမ်းဖြင့် portal သို့ အလိုအလျောက် ဝင်ရောက်ပါသည်။',
+  );
+  String get portal2faRequired => _t(
+    'Two-factor authentication is enabled on this account. Sign in to the portal manually below.',
+    'ဤအကောင့်တွင် နှစ်ဆင့်အတည်ပြုချက် ဖွင့်ထားပါသည်။ အောက်တွင် portal သို့ ကိုယ်တိုင်ဝင်ရောက်ပါ။',
+  );
+  String get portalCaptchaRequired => _t(
+    'Ruijie Cloud asked for a verification code. Sign in to the portal manually below.',
+    'Ruijie Cloud မှ အတည်ပြုကုဒ် တောင်းခံနေပါသည်။ အောက်တွင် portal သို့ ကိုယ်တိုင်ဝင်ရောက်ပါ။',
+  );
   String get portalSignIn =>
       _t('Sign in to Ruijie Cloud', 'Ruijie Cloud သို့ ဝင်ရောက်ရန်');
   String get portalSignInSuccess =>
@@ -358,8 +380,8 @@ class AppStrings {
     'Ruijie Cloud မှ ချိတ်ဆက်မှု ဖြတ်မလား?',
   );
   String get disconnectConfirmBody => _t(
-    'Saved App ID, Secret / token and portal session will be removed from this device.',
-    'သိမ်းထားသော App ID၊ Secret / token နှင့် portal session များကို ဤစက်မှ ဖယ်ရှားပါမည်။',
+    'Saved email, password, App ID, Secret / token and portal session will be removed from this device.',
+    'သိမ်းထားသော အီးမေးလ်၊ စကားဝှက်၊ App ID၊ Secret / token နှင့် portal session များကို ဤစက်မှ ဖယ်ရှားပါမည်။',
   );
   String get accountNameLabel => _t('Signed in as', 'ဝင်ရောက်ထားသူ');
   String get modeLabel => _t('Sign-in method', 'ဝင်ရောက်မှုနည်းလမ်း');
@@ -389,6 +411,10 @@ class AppStrings {
   String get apiErrLogin => _t(
     'Login failed. Check your App ID and App Secret.',
     'ဝင်ရောက်မှု မအောင်မြင်ပါ။ App ID နှင့် App Secret ကို စစ်ဆေးပါ။',
+  );
+  String get apiErrEmailLogin => _t(
+    'Incorrect email or password.',
+    'အီးမေးလ် သို့မဟုတ် စကားဝှက် မှားနေပါသည်။',
   );
   String get apiErrParam => _t(
     'Invalid request parameters.',
@@ -438,6 +464,9 @@ class AppStrings {
         return apiErrRunning;
       case 1009:
         return apiErrLogin;
+      case 1106:
+      case 17:
+        return apiErrEmailLogin;
       case -1002:
         return apiErrInternal;
       default:
@@ -453,6 +482,20 @@ class AppStrings {
     if (raw.isEmpty) return unknownError;
     final m = raw.toLowerCase();
     if (m.contains('timed out') || m.contains('timeout')) return apiErrTimeout;
+    if (m.contains('two-factor') || m.contains('2fa')) {
+      return portal2faRequired;
+    }
+    if (m.contains('verification code') || m.contains('captcha')) {
+      return portalCaptchaRequired;
+    }
+    if (m.contains('incorrect username or password') ||
+        m.contains('incorrect email') ||
+        m.contains('email or password')) {
+      return apiErrEmailLogin;
+    }
+    if (m.contains('portal session') || m.contains('portal expired')) {
+      return portalExpired;
+    }
     if (m.contains('network') ||
         m.contains('failed host lookup') ||
         m.contains('socket') ||
@@ -489,15 +532,33 @@ class AppStrings {
     if (error is NetworkException) return networkError;
     if (error is RuijieException) {
       if (error.code == -1 && error.message.isNotEmpty) return error.message;
+      final lower = error.message.toLowerCase();
+      if ((error.code == 3 || error.code == 4) &&
+          (lower.contains('portal') ||
+              lower.contains('session expired') ||
+              lower.contains('sign in'))) {
+        return portalExpired;
+      }
       return apiError(error.code, error.message);
     }
     if (error is PortalCancelledException) return portalLoginCancelled;
     if (error is PortalRequiredException) return portalRequiredBody;
     if (error is PortalExpiredException) return portalExpired;
     if (error is PortalException) {
-      return error.message.trim().isEmpty
-          ? portalSignInFailed
-          : error.message.trim();
+      final raw = error.message.trim();
+      final lower = raw.toLowerCase();
+      if (lower.contains('two-factor') || lower.contains('2fa')) {
+        return portal2faRequired;
+      }
+      if (lower.contains('verification code') || lower.contains('captcha')) {
+        return portalCaptchaRequired;
+      }
+      if (lower.contains('incorrect username or password') ||
+          lower.contains('incorrect email') ||
+          lower.contains('email or password')) {
+        return apiErrEmailLogin;
+      }
+      return raw.isEmpty ? portalSignInFailed : raw;
     }
     final s = error.toString().replaceFirst('Exception: ', '').trim();
     return s.isEmpty ? unknownError : s;

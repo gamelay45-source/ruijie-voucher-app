@@ -6,7 +6,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/ruijie_api.dart';
 import '../models/models.dart';
+import '../services/portal_login.dart';
 import '../services/portal_service.dart';
+import '../services/secure_store.dart';
 import '../utils/formatters.dart';
 
 /// Thrown when Block / Unblock is attempted without a portal session.
@@ -27,13 +29,16 @@ class PortalCancelledException implements Exception {
 /// Global application state. Persists credentials and preferences locally and
 /// exposes every network action the screens need.
 class AppState extends ChangeNotifier {
-  AppState._(this._prefs) : _api = RuijieApi(baseUrl: defaultBase);
+  AppState._(this._prefs, this._secure)
+    : _api = RuijieApi(baseUrl: defaultBase);
 
   static const String defaultBase = RuijieApi.defaultBase;
 
   static const String _kMode = 'auth_mode';
   static const String _kAppId = 'app_id';
   static const String _kSecret = 'app_secret';
+  static const String _kEmail = 'email';
+  static const String _kPassword = 'password';
   static const String _kToken = 'access_token';
   static const String _kBaseUrl = 'base_url';
   static const String _kGroupId = 'group_id';
@@ -45,7 +50,17 @@ class AppState extends ChangeNotifier {
   static const String _kAutoRefresh = 'auto_refresh';
   static const int maxGeneratedStored = 4000;
 
+  static const List<String> _secretKeys = [
+    _kAppId,
+    _kSecret,
+    _kEmail,
+    _kPassword,
+    _kToken,
+    _kPortal,
+  ];
+
   final SharedPreferences _prefs;
+  final SecureStore _secure;
   final RuijieApi _api;
 
   // Lifecycle / connection
@@ -57,9 +72,11 @@ class AppState extends ChangeNotifier {
   Object? connectionFailure;
 
   // Credentials (kept so Settings and Login can show them)
-  String _mode = RuijieApi.modeAppId;
+  String _mode = RuijieApi.modeEmail;
   String _appId = '';
   String _appSecret = '';
+  String _email = '';
+  String _password = '';
   String _token = '';
   String _baseUrl = defaultBase;
 
@@ -102,6 +119,7 @@ class AppState extends ChangeNotifier {
   // Portal session
   String portalCookies = '';
   bool portalBusy = false;
+  String? portalError;
 
   // Preferences
   String lang = 'en';
@@ -109,8 +127,8 @@ class AppState extends ChangeNotifier {
 
   static Future<AppState> create() async {
     final prefs = await SharedPreferences.getInstance();
-    final state = AppState._(prefs);
-    state._loadLocal();
+    final state = AppState._(prefs, SecureStore(prefs));
+    await state._loadLocal();
     state.initialized = true;
     if (state._hasCreds) {
       state.restoring = true;
@@ -125,6 +143,8 @@ class AppState extends ChangeNotifier {
         mode: _mode,
         appId: _appId,
         secret: _appSecret,
+        email: _email,
+        password: _password,
         token: _token,
         baseUrl: _baseUrl,
         reuseAppIdToken: true,
@@ -140,12 +160,19 @@ class AppState extends ChangeNotifier {
   String get authMode => _mode;
   String get appId => _appId;
   String get appSecret => _appSecret;
+  String get email => _email;
+  String get password => _password;
   String get accessToken => _token;
   String get serverUrl => _baseUrl;
   bool get hasPortalSession => portalCookies.isNotEmpty;
+  bool get canAutoPortalSignIn =>
+      _mode == RuijieApi.modeEmail && _email.isNotEmpty && _password.isNotEmpty;
   bool get hasCreds => _hasCreds;
 
   bool get _hasCreds {
+    if (_mode == RuijieApi.modeEmail) {
+      return _email.isNotEmpty && _password.isNotEmpty;
+    }
     if (_mode == RuijieApi.modeToken) return _token.isNotEmpty;
     return _appId.isNotEmpty && _appSecret.isNotEmpty;
   }
@@ -159,6 +186,7 @@ class AppState extends ChangeNotifier {
 
   /// Friendly account name for the Settings / site picker.
   String get accountName {
+    if (_mode == RuijieApi.modeEmail && _email.isNotEmpty) return _email;
     final name = firstString(account, [
       'name',
       'accountName',
@@ -169,6 +197,7 @@ class AppState extends ChangeNotifier {
       'nickName',
     ]);
     if (name.isNotEmpty) return name;
+    if (_email.isNotEmpty) return _email;
     return selectedGroup?.name ?? '';
   }
 
@@ -193,38 +222,70 @@ class AppState extends ChangeNotifier {
 
   // ── Startup / persistence ─────────────────────────────────────────
 
-  void _loadLocal() {
+  Future<void> _loadLocal() async {
     try {
-      _mode = _prefs.getString(_kMode) ?? RuijieApi.modeAppId;
-      if (_mode != RuijieApi.modeToken) _mode = RuijieApi.modeAppId;
-      _appId = _prefs.getString(_kAppId) ?? '';
-      _appSecret = _prefs.getString(_kSecret) ?? '';
-      _token = _prefs.getString(_kToken) ?? '';
+      _mode = _prefs.getString(_kMode) ?? RuijieApi.modeEmail;
+      if (_mode != RuijieApi.modeToken &&
+          _mode != RuijieApi.modeAppId &&
+          _mode != RuijieApi.modeEmail) {
+        _mode = RuijieApi.modeEmail;
+      }
       _baseUrl = normalizeBaseUrl(_prefs.getString(_kBaseUrl) ?? defaultBase);
       lang = _prefs.getString(_kLang) == 'my' ? 'my' : 'en';
       thresholdMb = (_prefs.getInt(_kThreshold) ?? 500)
           .clamp(1, 102400)
           .toInt();
       autoRefresh = _prefs.getBool(_kAutoRefresh) ?? true;
-      portalCookies = _prefs.getString(_kPortal) ?? '';
       selectedGroupId = _prefs.getInt(_kGroupId);
 
-      final rawGenerated = _prefs.getString(_kGenerated);
-      if (rawGenerated != null && rawGenerated.trim().isNotEmpty) {
-        final decoded = jsonDecode(rawGenerated);
-        if (decoded is List) {
-          generated = decoded
-              .whereType<Map>()
-              .map((m) => Voucher.fromPrefsJson(asMap(m)))
-              .where((v) => v.code.isNotEmpty)
-              .toList();
+      _email = await _secure.read(_kEmail);
+      _password = await _secure.read(_kPassword);
+      _appId = await _secure.read(_kAppId);
+      _appSecret = await _secure.read(_kSecret);
+      _token = await _secure.read(_kToken);
+      portalCookies = await _secure.read(_kPortal);
+
+      // Migrate credentials written by older builds to plain SharedPreferences.
+      final legacyEmail = _prefs.getString(_kEmail) ?? '';
+      final legacyPassword = _prefs.getString(_kPassword) ?? '';
+      final legacyAppId = _prefs.getString(_kAppId) ?? '';
+      final legacySecret = _prefs.getString(_kSecret) ?? '';
+      final legacyToken = _prefs.getString(_kToken) ?? '';
+      final legacyPortal = _prefs.getString(_kPortal) ?? '';
+      if (_email.isEmpty) _email = legacyEmail;
+      if (_password.isEmpty) _password = legacyPassword;
+      if (_appId.isEmpty) _appId = legacyAppId;
+      if (_appSecret.isEmpty) _appSecret = legacySecret;
+      if (_token.isEmpty) _token = legacyToken;
+      if (portalCookies.isEmpty) portalCookies = legacyPortal;
+
+      if (_secretKeys.any((key) => _prefs.containsKey(key))) {
+        await _persistSecure();
+        for (final key in _secretKeys) {
+          await _prefs.remove(key);
         }
       }
 
-      final blocked = _prefs.getStringList(_kBlocked) ?? const <String>[];
-      for (final m in blocked) {
-        final n = normalizeMac(m);
-        if (n.isNotEmpty) _blockedMacs.add(n);
+      try {
+        final rawGenerated = _prefs.getString(_kGenerated);
+        if (rawGenerated != null && rawGenerated.trim().isNotEmpty) {
+          final decoded = jsonDecode(rawGenerated);
+          if (decoded is List) {
+            generated = decoded
+                .whereType<Map>()
+                .map((m) => Voucher.fromPrefsJson(asMap(m)))
+                .where((v) => v.code.isNotEmpty)
+                .toList();
+          }
+        }
+
+        final blocked = _prefs.getStringList(_kBlocked) ?? const <String>[];
+        for (final m in blocked) {
+          final n = normalizeMac(m);
+          if (n.isNotEmpty) _blockedMacs.add(n);
+        }
+      } catch (_) {
+        // Corrupt cached vouchers should never block app start.
       }
     } catch (_) {
       // Corrupt local data should never block app start.
@@ -278,6 +339,8 @@ class AppState extends ChangeNotifier {
     required String mode,
     String appId = '',
     String secret = '',
+    String email = '',
+    String password = '',
     String token = '',
     String baseUrl = defaultBase,
     bool reuseAppIdToken = false,
@@ -286,30 +349,54 @@ class AppState extends ChangeNotifier {
     connecting = true;
     connectionError = null;
     connectionFailure = null;
+    portalError = null;
     notifyListeners();
 
     final cleanMode = mode == RuijieApi.modeToken
         ? RuijieApi.modeToken
-        : RuijieApi.modeAppId;
+        : (mode == RuijieApi.modeEmail
+              ? RuijieApi.modeEmail
+              : RuijieApi.modeAppId);
     final cleanBase = normalizeBaseUrl(baseUrl);
     final cleanAppId = appId.trim();
     final cleanSecret = secret.trim();
+    final cleanEmail = email.trim();
+    final cleanPassword = password;
     final cleanToken = token.trim();
 
     try {
       if (cleanMode == RuijieApi.modeToken && cleanToken.isEmpty) {
         throw const RuijieException(4, 'Access token is required.');
       }
+      if (cleanMode == RuijieApi.modeEmail &&
+          (cleanEmail.isEmpty || cleanPassword.isEmpty)) {
+        throw const RuijieException(1106, 'Email and password are required.');
+      }
+      final reuseSavedPortal =
+          cleanMode == RuijieApi.modeEmail &&
+          cleanBase == _baseUrl &&
+          cleanEmail.toLowerCase() == _email.trim().toLowerCase();
       _api.configure(
         mode: cleanMode,
         appId: cleanAppId,
         secret: cleanSecret,
-        token: cleanMode == RuijieApi.modeAppId
-            ? (reuseAppIdToken ? cleanToken : '')
-            : cleanToken,
+        email: cleanEmail,
+        password: cleanPassword,
+        token: cleanMode == RuijieApi.modeToken
+            ? cleanToken
+            : (cleanMode == RuijieApi.modeAppId && reuseAppIdToken
+                  ? cleanToken
+                  : ''),
         baseUrl: cleanBase,
+        portalCookies: reuseSavedPortal ? portalCookies : '',
       );
-      if (cleanMode == RuijieApi.modeAppId &&
+      if (cleanMode == RuijieApi.modeEmail) {
+        // Reuse the saved portal session when present; the API signs in again
+        // automatically if Ruijie reports that it has expired.
+        if (_api.portalCookies.isEmpty) {
+          await _api.authenticate();
+        }
+      } else if (cleanMode == RuijieApi.modeAppId &&
           !(reuseAppIdToken && cleanToken.isNotEmpty)) {
         await _api.authenticate();
       }
@@ -318,12 +405,17 @@ class AppState extends ChangeNotifier {
       final loadedGroups = await _api.getGroupTree();
 
       _mode = cleanMode;
-      _appId = cleanAppId;
-      _appSecret = cleanSecret;
+      _appId = cleanMode == RuijieApi.modeAppId ? cleanAppId : '';
+      _appSecret = cleanMode == RuijieApi.modeAppId ? cleanSecret : '';
+      _email = cleanMode == RuijieApi.modeEmail ? cleanEmail : '';
+      _password = cleanMode == RuijieApi.modeEmail ? cleanPassword : '';
       _baseUrl = cleanBase;
       _token = cleanMode == RuijieApi.modeToken
           ? cleanToken
           : (_api.accessToken ?? cleanToken);
+      if (cleanMode == RuijieApi.modeEmail) {
+        portalCookies = _api.portalCookies;
+      }
 
       account = accountInfo;
       groups = loadedGroups;
@@ -376,6 +468,14 @@ class AppState extends ChangeNotifier {
       }
       return true;
     } catch (e) {
+      if (cleanMode == RuijieApi.modeEmail &&
+          cleanBase == _baseUrl &&
+          cleanEmail.toLowerCase() == _email.trim().toLowerCase() &&
+          cleanPassword == _password) {
+        // If a silent re-login succeeded before a later call failed, keep the
+        // fresh portal cookie for the next attempt / app restart.
+        await _syncPortalFromApi(persist: true);
+      }
       connecting = false;
       connected = false;
       connectionError = _rawError(e);
@@ -385,35 +485,91 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Copies portal cookie changes made by auto re-login out of the API client.
+  Future<void> _syncPortalFromApi({bool persist = false}) async {
+    if (_api.authMode != RuijieApi.modeEmail) return;
+    final live = _api.portalCookies;
+    if (live == portalCookies) return;
+    portalCookies = live;
+    if (persist) {
+      await _secure.write(_kPortal, live);
+      await _prefs.remove(_kPortal);
+    }
+  }
+
   String _rawError(Object e) {
     if (e is RuijieException) {
+      final lower = e.message.toLowerCase();
       if (e.code == 1 || e.code == 1009) return 'Invalid App ID or App Secret.';
+      if ((e.code == 1106 || e.code == 17) && lower.contains('required')) {
+        return e.message;
+      }
+      if (e.code == 1106 || e.code == 17) return 'Incorrect email or password.';
       if (e.code == 3 || e.code == 4) {
+        final lower = e.message.toLowerCase();
+        if (lower.contains('portal') ||
+            lower.contains('sign in') ||
+            lower.contains('session expired')) {
+          return e.message;
+        }
         return 'Access token is invalid or expired.';
       }
       return e.message;
+    }
+    if (e is PortalTwoFactorException) {
+      return 'Two-factor authentication is enabled on this account.';
+    }
+    if (e is PortalException) {
+      final raw = e.message.trim();
+      final lower = raw.toLowerCase();
+      if (lower.contains('incorrect username or password') ||
+          lower.contains('incorrect email') ||
+          lower.contains('email or password')) {
+        return 'Incorrect email or password.';
+      }
+      return raw;
     }
     if (e is NetworkException) return e.message;
     return e.toString().replaceFirst('Exception: ', '');
   }
 
-  Future<void> _persistCreds() async {
-    await _prefs.setString(_kMode, _mode);
-    await _prefs.setString(_kAppId, _mode == RuijieApi.modeAppId ? _appId : '');
-    await _prefs.setString(
+  Future<void> _persistSecure() async {
+    await _secure.write(_kEmail, _mode == RuijieApi.modeEmail ? _email : '');
+    await _secure.write(
+      _kPassword,
+      _mode == RuijieApi.modeEmail ? _password : '',
+    );
+    await _secure.write(_kAppId, _mode == RuijieApi.modeAppId ? _appId : '');
+    await _secure.write(
       _kSecret,
       _mode == RuijieApi.modeAppId ? _appSecret : '',
     );
-    await _prefs.setString(_kToken, _token);
+    await _secure.write(_kToken, _token);
+    await _secure.write(_kPortal, portalCookies);
+  }
+
+  Future<void> _persistCreds() async {
+    await _prefs.setString(_kMode, _mode);
     await _prefs.setString(_kBaseUrl, _baseUrl);
+    await _persistSecure();
   }
 
   Future<void> _persistAccessToken() async {
-    if (_mode != RuijieApi.modeAppId) return;
-    final live = _api.accessToken;
-    if (live == null || live.isEmpty || live == _token) return;
-    _token = live;
-    await _prefs.setString(_kToken, live);
+    if (_mode != RuijieApi.modeToken) {
+      final live = _api.accessToken;
+      if (live != null && live.isNotEmpty && live != _token) {
+        _token = live;
+        await _secure.write(_kToken, live);
+      }
+    }
+    if (_mode == RuijieApi.modeEmail) {
+      final livePortal = _api.portalCookies;
+      if (livePortal != portalCookies) {
+        portalCookies = livePortal;
+        await _secure.write(_kPortal, livePortal);
+        await _prefs.remove(_kPortal);
+      }
+    }
   }
 
   Future<void> disconnect() async {
@@ -427,8 +583,10 @@ class AppState extends ChangeNotifier {
     _api.clear();
     _appId = '';
     _appSecret = '';
+    _email = '';
+    _password = '';
     _token = '';
-    _mode = RuijieApi.modeAppId;
+    _mode = RuijieApi.modeEmail;
     _baseUrl = defaultBase;
     account = <String, dynamic>{};
     groups = <SiteGroup>[];
@@ -447,19 +605,20 @@ class AppState extends ChangeNotifier {
     _blockedMacs.clear();
     portalCookies = '';
     portalBusy = false;
+    portalError = null;
 
     for (final k in [
       _kMode,
-      _kAppId,
-      _kSecret,
-      _kToken,
       _kBaseUrl,
       _kGroupId,
       'last_group_name',
-      _kPortal,
       _kBlocked,
+      ..._secretKeys,
     ]) {
       await _prefs.remove(k);
+    }
+    for (final k in _secretKeys) {
+      await _secure.remove(k);
     }
     await PortalService.clearCookies();
     notifyListeners();
@@ -502,7 +661,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       final loaded = await _api.getUserGroups(groupId);
-      await _persistAccessToken();
       if (selectedGroupId == groupId) {
         packages = loaded;
         packagesError = null;
@@ -512,6 +670,7 @@ class AppState extends ChangeNotifier {
         packagesError = _rawError(e);
       }
     } finally {
+      await _persistAccessToken();
       if (_packagesGroupId == groupId) packagesLoading = false;
       notifyListeners();
     }
@@ -527,7 +686,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       final page = await _api.getAllVouchers(groupId);
-      await _persistAccessToken();
       if (selectedGroupId == groupId) {
         cloudVouchers = page.list;
         cloudTotal = page.count;
@@ -538,6 +696,7 @@ class AppState extends ChangeNotifier {
         cloudError = _rawError(e);
       }
     } finally {
+      await _persistAccessToken();
       cloudLoading = false;
       notifyListeners();
     }
@@ -659,6 +818,7 @@ class AppState extends ChangeNotifier {
         lastGeneratedCount = added.length;
         await _saveGenerated();
       }
+      await _persistAccessToken();
       generating = false;
       notifyListeners();
     }
@@ -706,7 +866,6 @@ class AppState extends ChangeNotifier {
     }
     try {
       final list = await _api.getOnlineUsers(groupId);
-      await _persistAccessToken();
       if (selectedGroupId == groupId) {
         onlineUsers = list;
         usersError = null;
@@ -717,6 +876,7 @@ class AppState extends ChangeNotifier {
         usersError = _rawError(e);
       }
     } finally {
+      await _persistAccessToken();
       _usersInFlight = false;
       usersLoading = false;
       notifyListeners();
@@ -734,31 +894,70 @@ class AppState extends ChangeNotifier {
       final result = await PortalService.login(_api.baseUrl);
       if (result == null) return false;
       final cookies = asString(result['cookies']);
-      if (cookies.isEmpty) {
+      if (!_hasPortalSessionCookie(cookies)) {
         throw const PortalException(
           'Ruijie sign-in finished without a session cookie. Please try again.',
         );
       }
       portalCookies = cookies;
-      await _prefs.setString(_kPortal, cookies);
+      _api.setPortalCookies(cookies);
+      portalError = null;
+      await _secure.write(_kPortal, cookies);
+      await _prefs.remove(_kPortal);
       return true;
+    } catch (e) {
+      portalError = _rawError(e);
+      rethrow;
     } finally {
       portalBusy = false;
       notifyListeners();
     }
   }
 
+  /// Signs in to the web portal over HTTPS with the saved email & password and
+  /// stores the resulting `/webproxy` session cookie.
+  Future<void> _portalSignInWithCredentials(
+    String email,
+    String password,
+  ) async {
+    try {
+      final cookies = await _api.signInPortal(email: email, password: password);
+      portalCookies = cookies;
+      portalError = null;
+      await _secure.write(_kPortal, cookies);
+      await _prefs.remove(_kPortal);
+    } catch (e) {
+      portalError = _rawError(e);
+      rethrow;
+    }
+  }
+
   Future<void> signOutPortal() async {
     portalCookies = '';
+    portalError = null;
+    _api.setPortalCookies('');
+    await _secure.write(_kPortal, '');
     await _prefs.remove(_kPortal);
     await PortalService.clearCookies();
     notifyListeners();
   }
 
-  void _dropPortalSession() {
+  static bool _hasPortalSessionCookie(String header) {
+    for (final part in header.split(';')) {
+      final p = part.trim();
+      if (p.startsWith('SESSION=') && p.length > 'SESSION='.length) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _dropPortalSession() async {
     portalCookies = '';
-    _prefs.remove(_kPortal);
-    unawaited(PortalService.clearCookies());
+    _api.setPortalCookies('');
+    await _secure.write(_kPortal, '');
+    await _prefs.remove(_kPortal);
+    await PortalService.clearCookies();
   }
 
   Future<void> blockDevice(String mac) => _setBlocked(mac, true);
@@ -770,7 +969,15 @@ class AppState extends ChangeNotifier {
     if (group == null) throw const PortalException('No site selected.');
     final norm = normalizeMac(mac);
     if (norm.isEmpty) throw const PortalException('Invalid MAC address.');
-    if (portalCookies.isEmpty) throw const PortalRequiredException();
+    if (portalCookies.isEmpty) {
+      if (_mode == RuijieApi.modeEmail &&
+          _email.isNotEmpty &&
+          _password.isNotEmpty) {
+        await _portalSignInWithCredentials(_email, _password);
+      } else {
+        throw const PortalRequiredException();
+      }
+    }
 
     blockingMac = norm;
     notifyListeners();
@@ -778,13 +985,30 @@ class AppState extends ChangeNotifier {
       final envelope = block
           ? PortalEnvelopes.block(group.id, norm)
           : PortalEnvelopes.unblock(group.id, norm);
-      final res = await PortalService.post(
-        baseUrl: _api.baseUrl,
-        apiPath: PortalEnvelopes.apiPath(group.id),
-        envelope: envelope,
-        cookies: portalCookies,
-      );
-      _checkPortalResponse(res);
+      var reauthenticated = false;
+      while (true) {
+        try {
+          final res = await PortalService.post(
+            baseUrl: _api.baseUrl,
+            apiPath: PortalEnvelopes.apiPath(group.id),
+            envelope: envelope,
+            cookies: portalCookies,
+          );
+          await _checkPortalResponse(res);
+          break;
+        } on PortalExpiredException {
+          if (_mode == RuijieApi.modeEmail &&
+              !reauthenticated &&
+              _email.isNotEmpty &&
+              _password.isNotEmpty) {
+            reauthenticated = true;
+            await _portalSignInWithCredentials(_email, _password);
+            continue;
+          }
+          rethrow;
+        }
+      }
+      await _persistAccessToken();
       if (block) {
         _blockedMacs.add(norm);
       } else {
@@ -797,14 +1021,14 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void _checkPortalResponse(PortalPostResult res) {
+  Future<void> _checkPortalResponse(PortalPostResult res) async {
     final lower = res.lowerBody;
     if (res.sessionDead ||
         lower.contains('not login') ||
         lower.contains('ssojump') ||
         res.http == 401 ||
         res.http == 403) {
-      _dropPortalSession();
+      await _dropPortalSession();
       throw const PortalExpiredException();
     }
     if (res.http == 0) {
@@ -821,10 +1045,14 @@ class AppState extends ChangeNotifier {
     if (json != null) {
       if (json.containsKey('code')) {
         final code = asInt(json['code'], 0);
+        if (code == 3 || code == -97 || code == 401 || code == 403) {
+          await _dropPortalSession();
+          throw const PortalExpiredException();
+        }
         if (code != 0) {
           final msg = firstString(json, ['msg', 'message', 'error']);
           if (msg.toLowerCase().contains('not login')) {
-            _dropPortalSession();
+            await _dropPortalSession();
             throw const PortalExpiredException();
           }
           throw PortalException(

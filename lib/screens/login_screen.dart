@@ -4,6 +4,7 @@ import '../api/ruijie_api.dart';
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import '../utils/formatters.dart';
 import '../widgets/common.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -16,10 +17,13 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final _appId = TextEditingController();
   final _secret = TextEditingController();
+  final _email = TextEditingController();
+  final _password = TextEditingController();
   final _token = TextEditingController();
   final _server = TextEditingController(text: RuijieApi.defaultBase);
-  String _mode = RuijieApi.modeAppId;
+  String _mode = RuijieApi.modeEmail;
   bool _obscureSecret = true;
+  bool _obscurePassword = true;
   bool _seeded = false;
   String? _formError;
 
@@ -32,6 +36,8 @@ class _LoginScreenState extends State<LoginScreen> {
     _mode = app.authMode;
     _appId.text = app.appId;
     _secret.text = app.appSecret;
+    _email.text = app.email;
+    _password.text = app.password;
     _token.text = app.accessToken;
     _server.text = app.serverUrl.isEmpty
         ? RuijieApi.defaultBase
@@ -42,6 +48,8 @@ class _LoginScreenState extends State<LoginScreen> {
   void dispose() {
     _appId.dispose();
     _secret.dispose();
+    _email.dispose();
+    _password.dispose();
     _token.dispose();
     _server.dispose();
     super.dispose();
@@ -51,7 +59,17 @@ class _LoginScreenState extends State<LoginScreen> {
     FocusScope.of(context).unfocus();
     final appId = _appId.text.trim();
     final secret = _secret.text.trim();
+    final email = _email.text.trim();
+    final password = _password.text;
     final token = _token.text.trim();
+    if (_mode == RuijieApi.modeEmail && (email.isEmpty || password.isEmpty)) {
+      setState(() => _formError = s.fillFields);
+      return;
+    }
+    if (_mode == RuijieApi.modeEmail && !isValidEmail(email)) {
+      setState(() => _formError = s.invalidEmail);
+      return;
+    }
     if (_mode == RuijieApi.modeAppId && (appId.isEmpty || secret.isEmpty)) {
       setState(() => _formError = s.fillFields);
       return;
@@ -65,6 +83,8 @@ class _LoginScreenState extends State<LoginScreen> {
       mode: _mode,
       appId: appId,
       secret: secret,
+      email: email,
+      password: password,
       token: token,
       baseUrl: _server.text.trim().isEmpty
           ? RuijieApi.defaultBase
@@ -242,6 +262,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     children: [
                       _ModeToggle(
                         mode: _mode,
+                        labelEmail: s.modeEmail,
                         labelAppId: s.modeAppId,
                         labelToken: s.modeToken,
                         enabled: !busy,
@@ -251,7 +272,56 @@ class _LoginScreenState extends State<LoginScreen> {
                         }),
                       ),
                       const SizedBox(height: 16),
-                      if (_mode == RuijieApi.modeAppId) ...[
+                      if (_mode == RuijieApi.modeEmail) ...[
+                        TextField(
+                          controller: _email,
+                          enabled: !busy,
+                          keyboardType: TextInputType.emailAddress,
+                          textInputAction: TextInputAction.next,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          autofillHints: const [AutofillHints.email],
+                          decoration: appInputDecoration(
+                            labelText: s.fieldEmail,
+                            hintText: s.emailHint,
+                            prefixIcon: const Icon(
+                              Icons.alternate_email_rounded,
+                              color: AppColors.muted,
+                              size: 20,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _password,
+                          enabled: !busy,
+                          obscureText: _obscurePassword,
+                          textInputAction: TextInputAction.next,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          autofillHints: const [AutofillHints.password],
+                          decoration: appInputDecoration(
+                            labelText: s.fieldPassword,
+                            prefixIcon: const Icon(
+                              Icons.lock_outline_rounded,
+                              color: AppColors.muted,
+                              size: 20,
+                            ),
+                            suffixIcon: IconButton(
+                              onPressed: () => setState(
+                                () => _obscurePassword = !_obscurePassword,
+                              ),
+                              icon: Icon(
+                                _obscurePassword
+                                    ? Icons.visibility_outlined
+                                    : Icons.visibility_off_outlined,
+                                color: AppColors.muted,
+                                size: 20,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ] else if (_mode == RuijieApi.modeAppId) ...[
                         TextField(
                           controller: _appId,
                           enabled: !busy,
@@ -314,6 +384,17 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           ),
                         ),
+                      if (_mode == RuijieApi.modeEmail) ...[
+                        const SizedBox(height: 9),
+                        Text(
+                          s.emailModeNote,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppColors.muted,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 12),
                       TextField(
                         controller: _server,
@@ -431,6 +512,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
 class _ModeToggle extends StatelessWidget {
   final String mode;
+  final String labelEmail;
   final String labelAppId;
   final String labelToken;
   final bool enabled;
@@ -438,6 +520,7 @@ class _ModeToggle extends StatelessWidget {
 
   const _ModeToggle({
     required this.mode,
+    required this.labelEmail,
     required this.labelAppId,
     required this.labelToken,
     required this.enabled,
@@ -449,51 +532,54 @@ class _ModeToggle extends StatelessWidget {
     Widget tab(String value, String label, IconData icon) {
       final selected = mode == value;
       return Expanded(
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            borderRadius: BorderRadius.circular(12),
-            onTap: enabled ? () => onChanged(value) : null,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
-              decoration: BoxDecoration(
-                color: selected ? AppColors.surface : Colors.transparent,
-                borderRadius: BorderRadius.circular(12),
-                boxShadow: selected
-                    ? [
-                        BoxShadow(
-                          color: AppColors.navy.withValues(alpha: 0.10),
-                          blurRadius: 8,
-                          offset: const Offset(0, 2),
-                        ),
-                      ]
-                    : null,
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    icon,
-                    size: 15,
-                    color: selected ? AppColors.royal : AppColors.muted,
-                  ),
-                  const SizedBox(width: 5),
-                  Flexible(
-                    child: Text(
+        child: SizedBox(
+          height: 52,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: enabled ? () => onChanged(value) : null,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                decoration: BoxDecoration(
+                  color: selected ? AppColors.surface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                  boxShadow: selected
+                      ? [
+                          BoxShadow(
+                            color: AppColors.navy.withValues(alpha: 0.10),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ]
+                      : null,
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      icon,
+                      size: 16,
+                      color: selected ? AppColors.royal : AppColors.muted,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
                       label,
-                      maxLines: 1,
+                      maxLines: 2,
+                      textAlign: TextAlign.center,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 12.5,
+                        fontSize: 10.8,
+                        height: 1.15,
                         fontWeight: selected
                             ? FontWeight.w800
                             : FontWeight.w600,
                         color: selected ? AppColors.navy : AppColors.muted,
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -509,6 +595,8 @@ class _ModeToggle extends StatelessWidget {
       ),
       child: Row(
         children: [
+          tab(RuijieApi.modeEmail, labelEmail, Icons.alternate_email_rounded),
+          const SizedBox(width: 4),
           tab(RuijieApi.modeAppId, labelAppId, Icons.vpn_key_outlined),
           const SizedBox(width: 4),
           tab(RuijieApi.modeToken, labelToken, Icons.token_outlined),

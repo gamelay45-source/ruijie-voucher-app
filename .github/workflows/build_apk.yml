@@ -88,7 +88,7 @@ jobs:
             3. Open the APK and install.
 
             ### Features
-            - Ruijie Cloud OpenAPI login (App ID + Secret, or Access Token)
+            - Ruijie Cloud login (Email & Password by default, App ID + Secret, or Access Token)
             - Voucher generator (package, quantity, numeric / alphanumeric / alphabetic codes)
             - A4 PDF export and system print (`pdf` + `printing`)
             - Online users with MAC, IP, data usage, bypass-risk alerts and Block / Unblock

@@ -6,9 +6,49 @@ import 'package:http/testing.dart';
 import 'package:space_rj_voucher_manager/api/ruijie_api.dart';
 import 'package:space_rj_voucher_manager/models/models.dart';
 import 'package:space_rj_voucher_manager/services/portal_envelopes.dart';
+import 'package:space_rj_voucher_manager/services/portal_login.dart';
 import 'package:space_rj_voucher_manager/services/voucher_pdf.dart';
 import 'package:space_rj_voucher_manager/utils/formatters.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+String _requestHeader(http.Request req, String name) {
+  for (final entry in req.headers.entries) {
+    if (entry.key.toLowerCase() == name.toLowerCase()) return entry.value;
+  }
+  return '';
+}
+
+http.Response? _handleSso(
+  http.Request req, {
+  String session = 'SESSION=fresh',
+}) {
+  if (req.method == 'GET' && req.url.path == '/sso/login') {
+    return http.Response(
+      '<input type="hidden" name="lt" value="LT-123">'
+      '<input type="hidden" name="execution" value="e1s1">'
+      '<input type="hidden" name="sign" value="sign-abc">',
+      200,
+      headers: {'set-cookie': 'JSESSIONID=js1; Path=/sso; HttpOnly'},
+    );
+  }
+  if (req.method == 'POST' && req.url.path == '/sso/validate/password') {
+    return http.Response(
+      jsonEncode({'code': 0, 'area': 'AS', 'isOpen2FA': false}),
+      200,
+    );
+  }
+  if (req.method == 'POST' && req.url.path == '/sso/login') {
+    return http.Response(
+      '',
+      302,
+      headers: {
+        'location': '/webproxy/private/login?ticket=ST-1',
+        'set-cookie': '$session; Path=/webproxy; HttpOnly',
+      },
+    );
+  }
+  return null;
+}
 
 void main() {
   group('formatters', () {
@@ -443,6 +483,653 @@ void main() {
       api.configure(mode: RuijieApi.modeToken, token: 'tok');
       final users = await api.getOnlineUsers(11);
       expect(users.single.mac, 'aa:bb:cc:dd:ee:01');
+    });
+  });
+
+  group('Email login & portal SSO', () {
+    const modulusHex =
+        'A8DE52F7FF1064AB858500A5994945862C60891642EE6D70F73C6E4595AA7940'
+        '16B2655569AF803E7377D49EBE2EEA34897DFB536F36515CAA250682C7AF08D3';
+
+    test('email validation helper', () {
+      expect(isValidEmail('owner@example.com'), isTrue);
+      expect(isValidEmail('  a.b+tag@sub.example.co '), isTrue);
+      expect(isValidEmail(''), isFalse);
+      expect(isValidEmail('plainaddress'), isFalse);
+      expect(isValidEmail('user@'), isFalse);
+      expect(isValidEmail('@example.com'), isFalse);
+      expect(isValidEmail('a b@example.com'), isFalse);
+      expect(isValidEmail('user@example'), isFalse);
+      expect(isValidEmail('user@@example.com'), isFalse);
+      expect(isValidEmail('user@example..com'), isFalse);
+    });
+
+    test('email mode signs in through portal SSO (no OpenAPI token)', () async {
+      final requests = <http.Request>[];
+      final api = RuijieApi(
+        client: MockClient((req) async {
+          requests.add(req);
+          final sso = _handleSso(req);
+          if (sso != null) return sso;
+          return http.Response('not found', 404);
+        }),
+      );
+      api.configure(
+        mode: RuijieApi.modeEmail,
+        email: 'owner@example.com',
+        password: 'secret',
+      );
+      expect(api.canAutoReauth, isTrue);
+      final cookie = await api.authenticate();
+      expect(cookie, 'SESSION=fresh');
+      expect(api.portalCookies, 'SESSION=fresh');
+      expect(api.hasPortalSession, isTrue);
+      expect(api.accessToken, isNull);
+      expect(requests.map((r) => '${r.method} ${r.url.path}').toList(), [
+        'GET /sso/login',
+        'POST /sso/validate/password',
+        'POST /sso/login',
+      ]);
+      expect(
+        requests.first.url.queryParameters['service'],
+        'https://cloud-as.ruijienetworks.com/webproxy/private/login',
+      );
+    });
+
+    test('portal email mode reads account, sites, packages and creates vouchers', () async {
+      final envelopes = <Map<String, dynamic>>[];
+      late http.Request accountRequest;
+      late http.Request createRequest;
+      final api = RuijieApi(
+        client: MockClient((req) async {
+          expect(req.method, 'POST');
+          expect(req.url.path, '/webproxy/common/api');
+          expect(_requestHeader(req, 'cookie'), 'SESSION=pre');
+          final envelope = jsonDecode(req.body) as Map<String, dynamic>;
+          envelopes.add(envelope);
+          final apiPath = envelope['api'] as String;
+          if (apiPath == '/org/account/info') {
+            accountRequest = req;
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'account': 'owner@example.com',
+                'userName': 'Owner',
+              }),
+              200,
+            );
+          }
+          if (apiPath == '/org/tenant/info') {
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'tenantId': 123,
+                'tenantName': 'Space RJ',
+                'aliasName': 'Space RJ',
+              }),
+              200,
+            );
+          }
+          if (apiPath == '/group/all/tree?1=1&group_id=0') {
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'groups': {
+                  'groupId': 1,
+                  'name': 'Root',
+                  'type': 'ROOT',
+                  'subGroups': [
+                    {'groupId': 11, 'name': 'Cafe', 'type': 'BUILDING'},
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (apiPath ==
+              '/network/cooperate/share/imported-project/list?pageNum=1&pageSize=100') {
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'sharedGroupList': [
+                  {'groupId': 22, 'groupName': 'Shared Site', 'tenantId': 456},
+                ],
+              }),
+              200,
+            );
+          }
+          if (apiPath == '/intl/usergroup/list/11') {
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'data': [
+                  {
+                    'id': 55,
+                    'userGroupName': '1 Day',
+                    'authProfileId': 'prof-1',
+                    'timePeriod': 1440,
+                    'price': 500,
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (apiPath ==
+              '/intlSamVoucher/create/Space%20RJ/owner@example.com/11') {
+            createRequest = req;
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'voucherData': {
+                  'code': 0,
+                  'list': [
+                    {'voucherCode': 'AB12CD34', 'expiryTime': 1700000000000},
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"code":5,"msg":"unexpected"}', 200);
+        }),
+      );
+      api.configure(
+        mode: RuijieApi.modeEmail,
+        email: 'owner@example.com',
+        password: 'secret',
+        portalCookies: 'SESSION=pre',
+      );
+
+      final info = await api.getAccountInfo();
+      expect(info['account'], 'owner@example.com');
+      expect(info['tenantName'], 'Space RJ');
+      expect(info['tenantId'], '123');
+
+      final accountEnvelope = envelopes.first;
+      expect(accountEnvelope['api'], '/org/account/info');
+      expect(accountEnvelope['method'], 'GET');
+      expect(accountEnvelope['module'], 'default');
+      expect(accountEnvelope['querys'], {'lang': 'en', 'cloudType': 'smb'});
+      expect(accountEnvelope['authParams'], {
+        'api': '/org/account/info',
+        'method': 'GET',
+      });
+      expect(
+        (accountEnvelope['authParams'] as Map).containsKey('module'),
+        isFalse,
+      );
+      expect(
+        accountRequest.url.toString(),
+        contains('/webproxy/common/api?/org/account/info'),
+      );
+      expect(_requestHeader(accountRequest, 'user-agent'), isNotEmpty);
+
+      final sites = await api.getGroupTree();
+      expect(sites.map((g) => g.id).toList(), [1, 11, 22]);
+      expect(sites.last.name, 'Shared Site');
+      expect(sites.last.description, 'Shared project');
+      final treeEnvelope = envelopes.firstWhere(
+        (e) => e['api'] == '/group/all/tree?1=1&group_id=0',
+      );
+      expect(treeEnvelope['querys'], {'lang': 'en', 'cloudType': 'smb'});
+
+      final packages = await api.getUserGroups(11);
+      expect(packages.single.id, 55);
+      expect(packages.single.name, '1 Day');
+      expect(packages.single.authProfileId, 'prof-1');
+      final pkgEnvelope = envelopes.firstWhere(
+        (e) => e['api'] == '/intl/usergroup/list/11',
+      );
+      expect(pkgEnvelope['querys'], {
+        'pageIndex': 1,
+        'pageSize': 100,
+        'group_id': 11,
+        'lang': 'en',
+        'cloudType': 'smb',
+      });
+
+      final created = await api.createVouchers(11, {
+        'quantity': 2,
+        'profile': 'prof-1',
+        'userGroupId': 55,
+        'createCodeType': '3',
+        'codeSize': 8,
+        'packageName': 'ignored by portal endpoint',
+      });
+      expect(created.map((e) => e['voucherCode']).toList(), ['AB12CD34']);
+      expect(
+        createRequest.url.toString(),
+        contains(
+          '/webproxy/common/api?/intlSamVoucher/create/Space%2520RJ/owner@example.com/11',
+        ),
+      );
+      final createEnvelope = envelopes.last;
+      expect(
+        createEnvelope['api'],
+        '/intlSamVoucher/create/Space%20RJ/owner@example.com/11',
+      );
+      expect(createEnvelope['method'], 'POST');
+      expect(createEnvelope['params'], {
+        'quantity': 2,
+        'profile': 'prof-1',
+        'userGroupId': 55,
+        'createCodeType': '3',
+        'codeSize': 8,
+      });
+    });
+
+    test('portal email mode lists vouchers and online users', () async {
+      final userPages = <int>[];
+      final api = RuijieApi(
+        client: MockClient((req) async {
+          expect(req.url.path, '/webproxy/common/api');
+          final envelope = jsonDecode(req.body) as Map<String, dynamic>;
+          final apiPath = envelope['api'] as String;
+          final querys = envelope['querys'] as Map<String, dynamic>;
+          if (apiPath == '/org/account/info') {
+            return http.Response(
+              jsonEncode({'code': 0, 'account': 'owner@example.com'}),
+              200,
+            );
+          }
+          if (apiPath == '/org/tenant/info') {
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'tenantId': 123,
+                'tenantName': 'Space RJ',
+              }),
+              200,
+            );
+          }
+          if (apiPath == '/intlSamVoucher/getList/Space%20RJ/11') {
+            expect(querys['tenantId'], '123');
+            expect(querys['ishttps'], isFalse);
+            expect(querys['start'], 0);
+            expect(querys['pageSize'], 200);
+            expect(querys['lang'], 'en');
+            expect(querys['cloudType'], 'smb');
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'voucherData': {
+                  'count': 2,
+                  'list': [
+                    {
+                      'voucherCode': 'AAA111',
+                      'status': '1',
+                      'packageName': '1 Day',
+                      'packagePrice': 500,
+                      'timePeriod': 1440,
+                    },
+                    {'voucherCode': 'BBB222', 'status': '2'},
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (apiPath == '/network/current/user/global/page') {
+            expect(envelope['module'], 'logbiz');
+            expect(querys['group_id'], 11);
+            expect(querys['lang'], 'en');
+            expect(querys['cloudType'], 'smb');
+            final page = querys['page_index'] as int;
+            userPages.add(page);
+            final count = page == 1 ? 100 : 1;
+            final start = page == 1 ? 1 : 101;
+            final list = [
+              for (var i = 0; i < count; i++)
+                {
+                  'mac':
+                      'aa:bb:cc:dd:ee:${(start + i).toRadixString(16).padLeft(2, '0')}',
+                  'ip': '10.0.0.${(start + i) % 250}',
+                },
+            ];
+            return http.Response(
+              jsonEncode({
+                'code': 0,
+                'totalCount': 101,
+                'currentCount': 5,
+                'list': list,
+              }),
+              200,
+            );
+          }
+          return http.Response('{"code":5,"msg":"unexpected"}', 200);
+        }),
+      );
+      api.configure(
+        mode: RuijieApi.modeEmail,
+        email: 'owner@example.com',
+        password: 'secret',
+        portalCookies: 'SESSION=pre',
+      );
+
+      final page = await api.getVoucherPage(11);
+      expect(page.count, 2);
+      expect(page.list.map((v) => v.code).toList(), ['AAA111', 'BBB222']);
+      expect(page.list.map((v) => v.status).toList(), ['unused', 'inuse']);
+
+      final users = await api.getOnlineUsers(11);
+      expect(users.length, 101);
+      expect(userPages, [1, 2]);
+    });
+
+    test(
+      'portal email mode silently re-authenticates on expired session',
+      () async {
+        var ssoLogins = 0;
+        var accountCalls = 0;
+        final cookiesSeen = <String>[];
+        final api = RuijieApi(
+          client: MockClient((req) async {
+            if (req.url.path == '/sso/login' && req.method == 'POST') {
+              ssoLogins++;
+            }
+            final sso = _handleSso(req, session: 'SESSION=fresh');
+            if (sso != null) return sso;
+            expect(req.url.path, '/webproxy/common/api');
+            final cookie = _requestHeader(req, 'cookie');
+            cookiesSeen.add(cookie);
+            final envelope = jsonDecode(req.body) as Map<String, dynamic>;
+            if (envelope['api'] == '/org/account/info') {
+              accountCalls++;
+              if (cookie == 'SESSION=old') {
+                return http.Response(
+                  jsonEncode({'code': 3, 'msg': 'not login'}),
+                  200,
+                );
+              }
+              return http.Response(
+                jsonEncode({'code': 0, 'account': 'owner@example.com'}),
+                200,
+              );
+            }
+            if (envelope['api'] == '/org/tenant/info') {
+              return http.Response(
+                jsonEncode({
+                  'code': 0,
+                  'tenantId': 123,
+                  'tenantName': 'Space RJ',
+                }),
+                200,
+              );
+            }
+            return http.Response('{"code":5,"msg":"unexpected"}', 200);
+          }),
+        );
+        api.configure(
+          mode: RuijieApi.modeEmail,
+          email: 'owner@example.com',
+          password: 'secret',
+          portalCookies: 'SESSION=old',
+        );
+        final info = await api.getAccountInfo();
+        expect(info['account'], 'owner@example.com');
+        expect(ssoLogins, 1);
+        expect(accountCalls, 2);
+        expect(api.portalCookies, 'SESSION=fresh');
+        expect(cookiesSeen.take(2).toList(), ['SESSION=old', 'SESSION=fresh']);
+      },
+    );
+
+    test(
+      'portal email mode clears cookies when re-authentication fails',
+      () async {
+        final api = RuijieApi(
+          client: MockClient((req) async {
+            if (req.url.path == '/sso/login' && req.method == 'GET') {
+              return http.Response(
+                '<input type="hidden" name="lt" value="LT-1">'
+                '<input type="hidden" name="execution" value="e1">',
+                200,
+              );
+            }
+            if (req.url.path == '/sso/validate/password') {
+              return http.Response(
+                jsonEncode({
+                  'code': 17,
+                  'msg': 'Incorrect username or password.',
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode({'code': 3, 'msg': 'not login'}),
+              200,
+            );
+          }),
+        );
+        api.configure(
+          mode: RuijieApi.modeEmail,
+          email: 'owner@example.com',
+          password: 'wrong',
+          portalCookies: 'SESSION=old',
+        );
+        await expectLater(
+          api.getAccountInfo(),
+          throwsA(
+            isA<PortalException>().having(
+              (e) => e.message,
+              'message',
+              contains('Incorrect username or password'),
+            ),
+          ),
+        );
+        expect(api.portalCookies, isEmpty);
+        expect(api.hasPortalSession, isFalse);
+      },
+    );
+
+    test('password RSA encryption is PKCS#1 padded for the web key', () {
+      final rsaModulus = BigInt.parse(modulusHex, radix: 16);
+      const password = 'MySecret123!';
+      final first = PortalSsoClient.encryptPassword(password);
+      final second = PortalSsoClient.encryptPassword(password);
+      // Randomized padding means two encryptions of the same password differ.
+      expect(first, isNot(second));
+      final bytes = base64Decode(first);
+      expect(bytes.length, 64);
+      final cipherInt = BigInt.parse(
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(),
+        radix: 16,
+      );
+      expect(cipherInt, greaterThan(BigInt.zero));
+      expect(cipherInt < rsaModulus, isTrue);
+      // A different password yields a different 512-bit block as well.
+      final other = PortalSsoClient.encryptPassword('AnotherPass1!');
+      expect(other, isNot(first));
+      expect(base64Decode(other).length, 64);
+      // The 512-bit key holds at most 53 bytes of message + PKCS#1 padding.
+      expect(
+        () => PortalSsoClient.encryptPassword('x' * 54),
+        throwsA(isA<PortalException>()),
+      );
+    });
+
+    test('portal SSO signs in and returns SESSION cookie', () async {
+      final requests = <http.Request>[];
+      final client = MockClient((req) async {
+        requests.add(req);
+        if (req.method == 'GET' && req.url.path == '/sso/login') {
+          expect(
+            req.url.queryParameters['service'],
+            'https://cloud-as.ruijienetworks.com/webproxy/private/login',
+          );
+          return http.Response(
+            '<form action="/sso/login" method="post">'
+            '<input type="hidden" name="lt" value="LT-123">'
+            '<input name="execution" value="e1s1">'
+            '<input type="hidden" name="sign" value="sign-abc">'
+            '</form>',
+            200,
+            headers: {'set-cookie': 'JSESSIONID=js1; Path=/sso; HttpOnly'},
+          );
+        }
+        if (req.method == 'POST' && req.url.path == '/sso/validate/password') {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          expect(body['account'], 'owner@example.com');
+          expect(body['password'], isA<String>());
+          expect((body['password'] as String).length, greaterThan(20));
+          return http.Response(
+            jsonEncode({'code': 0, 'area': 'cloud-area', 'isOpen2FA': false}),
+            200,
+          );
+        }
+        if (req.method == 'POST' && req.url.path == '/sso/login') {
+          final params = Uri.splitQueryString(req.body);
+          expect(params['username'], 'owner@example.com');
+          expect(params['lt'], 'LT-123');
+          expect(params['execution'], 'e1s1');
+          expect(params['sign'], 'sign-abc');
+          expect(params['_eventId'], 'submit');
+          expect(params['submit'], 'Sign In');
+          expect(params['selectedCloud'], 'cloud-area');
+          expect(params['password'], isNotEmpty);
+          final cookie = req.headers.entries
+              .firstWhere(
+                (e) => e.key.toLowerCase() == 'cookie',
+                orElse: () => const MapEntry('', ''),
+              )
+              .value;
+          expect(cookie, contains('JSESSIONID=js1'));
+          return http.Response(
+            '',
+            302,
+            headers: {
+              'location': '/webproxy/sso/back?ticket=ST-1',
+              'set-cookie': 'SESSION=sess-abc; Path=/webproxy; HttpOnly',
+            },
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final cookie = await PortalSsoClient.signIn(
+        baseUrl: 'https://cloud-as.ruijienetworks.com',
+        email: 'owner@example.com',
+        password: 'secret',
+        client: client,
+      );
+      expect(cookie, 'SESSION=sess-abc');
+      expect(requests.map((r) => '${r.method} ${r.url.path}').toList(), [
+        'GET /sso/login',
+        'POST /sso/validate/password',
+        'POST /sso/login',
+      ]);
+    });
+
+    test(
+      'portal SSO follows the service redirect before returning cookies',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((req) async {
+          requests.add(req);
+          if (req.method == 'GET' && req.url.path == '/sso/login') {
+            return http.Response(
+              '<input type="hidden" name="lt" value="LT-1">'
+              '<input type="hidden" name="execution" value="e1">',
+              200,
+              headers: {'set-cookie': 'JSESSIONID=js1; Path=/sso; HttpOnly'},
+            );
+          }
+          if (req.method == 'POST' &&
+              req.url.path == '/sso/validate/password') {
+            return http.Response(
+              jsonEncode({'code': 0, 'area': 'AS', 'isOpen2FA': false}),
+              200,
+            );
+          }
+          if (req.method == 'POST' && req.url.path == '/sso/login') {
+            return http.Response(
+              '',
+              302,
+              headers: {'location': '/webproxy/private/login?ticket=ST-1'},
+            );
+          }
+          if (req.method == 'GET' &&
+              req.url.path == '/webproxy/private/login') {
+            expect(req.url.queryParameters['ticket'], 'ST-1');
+            return http.Response(
+              '',
+              302,
+              headers: {
+                'location': '/macc5/adminIntl/',
+                'set-cookie': 'SESSION=sess-redirect; Path=/webproxy; HttpOnly',
+              },
+            );
+          }
+          return http.Response('not found', 404);
+        });
+
+        final cookie = await PortalSsoClient.signIn(
+          baseUrl: 'https://cloud-as.ruijienetworks.com',
+          email: 'owner@example.com',
+          password: 'secret',
+          client: client,
+        );
+        expect(cookie, 'SESSION=sess-redirect');
+        expect(requests.map((r) => '${r.method} ${r.url.path}').toList(), [
+          'GET /sso/login',
+          'POST /sso/validate/password',
+          'POST /sso/login',
+          'GET /webproxy/private/login',
+        ]);
+      },
+    );
+
+    test('portal SSO maps invalid credentials and 2FA', () async {
+      Future<MockClient> clientFor(Map<String, dynamic> validateJson) async {
+        return MockClient((req) async {
+          if (req.method == 'GET' && req.url.path == '/sso/login') {
+            return http.Response(
+              '<input type="hidden" name="lt" value="LT-1">'
+              '<input type="hidden" name="execution" value="e1">',
+              200,
+            );
+          }
+          if (req.url.path == '/sso/validate/password') {
+            return http.Response(jsonEncode(validateJson), 200);
+          }
+          return http.Response('', 200);
+        });
+      }
+
+      await expectLater(
+        PortalSsoClient.signIn(
+          baseUrl: 'https://cloud-as.ruijienetworks.com',
+          email: 'owner@example.com',
+          password: 'wrong',
+          client: await clientFor({
+            'code': 17,
+            'msg':
+                'Incorrect username or password. You can try 4 more time(s).',
+          }),
+        ),
+        throwsA(
+          isA<PortalException>().having(
+            (e) => e.message,
+            'message',
+            contains('Incorrect username or password'),
+          ),
+        ),
+      );
+
+      await expectLater(
+        PortalSsoClient.signIn(
+          baseUrl: 'https://cloud-as.ruijienetworks.com',
+          email: 'owner@example.com',
+          password: 'secret',
+          client: await clientFor({
+            'code': 0,
+            'area': 'cloud-area',
+            'isOpen2FA': true,
+          }),
+        ),
+        throwsA(isA<PortalTwoFactorException>()),
+      );
     });
   });
 

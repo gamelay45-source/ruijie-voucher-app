@@ -1,10 +1,14 @@
 package com.spacerj.vouchermanager
 
 import android.app.Dialog
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -21,6 +25,11 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Space RJ Voucher Manager — native bridge.
@@ -34,6 +43,9 @@ import java.net.URL
 class MainActivity : FlutterActivity() {
 
     private val channelName = "com.spacerj.voucher/native"
+    private companion object {
+        const val SECURE_KEY_ALIAS = "spacerj_secure_store_v1"
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -60,6 +72,58 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                    "secureGet" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        Thread {
+                            try {
+                                val value = secureGet(key)
+                                runOnUiThread { result.success(value) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "secure_store_error",
+                                        e.message ?: "Secure read failed",
+                                        null
+                                    )
+                                }
+                            }
+                        }.start()
+                    }
+                    "secureSet" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        val value = call.argument<String>("value") ?: ""
+                        Thread {
+                            try {
+                                if (value.isEmpty()) secureRemove(key) else secureSet(key, value)
+                                runOnUiThread { result.success(true) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "secure_store_error",
+                                        e.message ?: "Secure write failed",
+                                        null
+                                    )
+                                }
+                            }
+                        }.start()
+                    }
+                    "secureRemove" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        Thread {
+                            try {
+                                secureRemove(key)
+                                runOnUiThread { result.success(true) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error(
+                                        "secure_store_error",
+                                        e.message ?: "Secure delete failed",
+                                        null
+                                    )
+                                }
+                            }
+                        }.start()
+                    }
                     "openUrl" -> {
                         val url = call.argument<String>("url") ?: ""
                         val ok = try {
@@ -75,6 +139,80 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    // ── Encrypted local storage (Android Keystore, AES-256-GCM) ──────
+    //
+    // Email, password, tokens and portal cookies are encrypted with a
+    // non-exportable key generated inside the Android Keystore. Only the
+    // ciphertext + IV is written to a private SharedPreferences file.
+
+    private fun securePrefs() =
+        getSharedPreferences("spacerj_secure_store", Context.MODE_PRIVATE)
+
+    private fun secureKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = keyStore.getEntry(SECURE_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) return existing.secretKey
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                SECURE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    private fun secureSet(key: String, value: String) {
+        if (key.isEmpty()) return
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secureKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
+        if (!securePrefs().edit().putString(key, encoded).commit()) {
+            throw IllegalStateException("Could not store encrypted value")
+        }
+    }
+
+    private fun secureGet(key: String): String {
+        if (key.isEmpty()) return ""
+        val encoded = securePrefs().getString(key, null) ?: return ""
+        return try {
+            val combined = Base64.decode(encoded, Base64.NO_WRAP)
+            if (combined.size <= 12) return ""
+            val iv = combined.copyOfRange(0, 12)
+            val ciphertext = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secureKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Keystore key changed (restored backup, cleared data): drop the
+            // unreadable entry so the user can simply sign in again.
+            try {
+                securePrefs().edit().remove(key).commit()
+            } catch (_: Exception) {
+            }
+            ""
+        }
+    }
+
+    private fun secureRemove(key: String) {
+        if (key.isEmpty()) return
+        if (!securePrefs().edit().remove(key).commit()) {
+            throw IllegalStateException("Could not remove encrypted value")
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()

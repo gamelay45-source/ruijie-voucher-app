@@ -94,6 +94,22 @@ String firstString(Map<String, dynamic> json, List<String> keys) {
   return '';
 }
 
+/// Lightweight email sanity check for the Email & Password sign-in form.
+bool isValidEmail(String input) {
+  final s = input.trim();
+  if (s.isEmpty || s.contains(' ') || s.contains('..')) return false;
+  final at = s.indexOf('@');
+  if (at <= 0 || at != s.lastIndexOf('@') || at == s.length - 1) return false;
+  final domain = s.substring(at + 1);
+  if (!domain.contains('.') ||
+      domain.startsWith('.') ||
+      domain.endsWith('.') ||
+      domain.contains('@')) {
+    return false;
+  }
+  return true;
+}
+
 // ── MAC address helpers ─────────────────────────────────────────────
 
 /// Strip separators and return the 12 lowercase hex digits ('' when invalid).

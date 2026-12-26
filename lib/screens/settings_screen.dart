@@ -205,6 +205,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final accountLabel = app.accountName;
     final modeLabel = app.authMode == RuijieApi.modeToken
         ? s.modeToken
+        : app.authMode == RuijieApi.modeEmail
+        ? s.modeEmail
         : s.modeAppId;
 
     return ListView(
@@ -270,6 +272,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     background: AppColors.sky,
                     icon: app.authMode == RuijieApi.modeToken
                         ? Icons.token_outlined
+                        : app.authMode == RuijieApi.modeEmail
+                        ? Icons.alternate_email_rounded
                         : Icons.vpn_key_outlined,
                   ),
                 ],
@@ -353,13 +357,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 11),
               Text(
-                s.portalSectionNote,
+                app.canAutoPortalSignIn
+                    ? s.portalAutoNote
+                    : s.portalSectionNote,
                 style: const TextStyle(
                   fontSize: 12,
                   color: AppColors.muted,
                   height: 1.5,
                 ),
               ),
+              if (!portalOn && app.canAutoPortalSignIn)
+                TextButton.icon(
+                  onPressed: app.portalBusy
+                      ? null
+                      : () => _signInPortal(app, s),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.royal,
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    textStyle: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  icon: app.portalBusy
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 16),
+                  label: Text(app.portalBusy ? s.connecting : s.portalSignIn),
+                ),
+              if (app.portalError != null && app.portalError!.trim().isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    s.describeErrorText(app.portalError!),
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.red,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
               const SizedBox(height: 13),
               if (portalOn)
                 OutlinedButton.icon(
